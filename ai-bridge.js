@@ -29,7 +29,7 @@
 
   async function callGemini(contents, opts = {}, isJson = false) {
     const key = getApiKey();
-    const model = opts.modelTier === 'complex' ? 'gemini-2.5-pro' : 'gemini-2.5-flash';
+    const model = opts.modelTier === 'complex' ? 'gemini-3.5-pro' : 'gemini-3.5-flash';
     const url = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`;
 
     const body = { contents };
