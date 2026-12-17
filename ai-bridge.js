@@ -1,9 +1,10 @@
-// ai-bridge.js — Cầu nối chạy Institute độc lập với Gemini API (tự động chọn model & dự phòng)
+// ai-bridge.js — Tự động dò model, cắt timeout 12s & ghi nhớ model ổn định
 (function () {
   if (window.claude && window.claude.use) return;
 
   const KEY_STORAGE = 'gbcfa:gemini_key';
   let CACHED_MODELS = null;
+  let LAST_GOOD_MODEL = null;
 
   function getApiKey() {
     let key = localStorage.getItem(KEY_STORAGE);
@@ -56,7 +57,12 @@
     };
 
     const sorted = [...CACHED_MODELS].sort((a, b) => rank(b) - rank(a));
-    return sorted.length ? sorted.slice(0, 4) : ['gemini-3.5-flash-lite'];
+    const list = sorted.slice(0, 5);
+    if (!list.includes('gemini-3.5-flash-lite')) list.push('gemini-3.5-flash-lite');
+    if (LAST_GOOD_MODEL && list.includes(LAST_GOOD_MODEL)) {
+      return [LAST_GOOD_MODEL, ...list.filter(m => m !== LAST_GOOD_MODEL)];
+    }
+    return list;
   }
 
   async function blobToBase64(blob) {
@@ -68,35 +74,60 @@
     });
   }
 
+  async function fetchWithTimeout(url, init, ms, userSignal) {
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort('timeout'), ms);
+    const onUserAbort = () => ctrl.abort('user');
+    if (userSignal) {
+      if (userSignal.aborted) { clearTimeout(timer); throw { code: 'cancelled' }; }
+      userSignal.addEventListener('abort', onUserAbort, { once: true });
+    }
+    try {
+      return await fetch(url, { ...init, signal: ctrl.signal });
+    } catch (e) {
+      if (userSignal && userSignal.aborted) throw { code: 'cancelled' };
+      if (ctrl.signal.aborted) throw { code: 'timeout' };
+      throw e;
+    } finally {
+      clearTimeout(timer);
+      if (userSignal) userSignal.removeEventListener('abort', onUserAbort);
+    }
+  }
+
   async function callGemini(contents, opts = {}, isJson = false) {
     const key = getApiKey();
     const models = await pickModels(key, opts.modelTier);
     const body = { contents };
-    if (isJson) {
-      body.generationConfig = { responseMimeType: 'application/json' };
-    }
+    if (isJson) body.generationConfig = { responseMimeType: 'application/json' };
 
     let lastErr = null;
     for (const model of models) {
+      if (opts.onText) opts.onText({ text: `⏳ Đang kết nối ${model}...` });
       const url = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`;
+
       let resp;
       try {
-        resp = await fetch(url, {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            'x-goog-api-key': key
+        resp = await fetchWithTimeout(
+          url,
+          {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', 'x-goog-api-key': key },
+            body: JSON.stringify(body)
           },
-          body: JSON.stringify(body),
-          signal: opts.signal
-        });
-      } catch (netErr) {
-        if (netErr && netErr.name === 'AbortError') throw { code: 'cancelled' };
-        alert('Lỗi kết nối mạng:\n' + (netErr?.message || netErr));
-        throw netErr;
+          isJson ? 30000 : 12000,
+          opts.signal
+        );
+      } catch (err) {
+        if (err && err.code === 'cancelled') throw err;
+        if (err && err.code === 'timeout') {
+          lastErr = { status: 'TIMEOUT', model };
+          continue; // Quá 12s -> chuyển ngay sang model khác
+        }
+        throw err;
       }
 
       if (resp.ok) {
+        LAST_GOOD_MODEL = model;
         const data = await resp.json();
         const text = data?.candidates?.[0]?.content?.parts?.map(p => p.text || '').join('') || '';
         if (opts.onText) opts.onText({ text });
@@ -112,14 +143,15 @@
         throw new Error(`Gemini API lỗi ${resp.status}`);
       }
       if (resp.status === 503 || resp.status === 429) {
-        continue; // Quá tải hoặc giới hạn tạm thời -> tự động chuyển sang model kế tiếp
+        if (LAST_GOOD_MODEL === model) LAST_GOOD_MODEL = null;
+        continue;
       }
 
       alert(`Lỗi từ Google khi gọi ${model} (${resp.status}):\n${errTxt}`);
       throw new Error(`Gemini API lỗi ${resp.status}`);
     }
 
-    alert(`Tất cả model đều đang quá tải (${lastErr?.status || 'lỗi mạng'}). Bạn thử lại sau 1 phút nhé.`);
+    alert(`Các máy chủ Gemini đều đang quá tải (${lastErr?.status || '503'}). Bạn thử lại sau ít phút nhé.`);
     throw { code: 'rate_limited' };
   }
 
@@ -128,25 +160,19 @@
       role: m.role === 'assistant' ? 'model' : 'user',
       parts: [{ text: String(m.content || '') }]
     }));
-    const text = await callGemini(contents, opts, false);
-    return { text };
+    return { text: await callGemini(contents, opts, false) };
   };
 
   sample.json = async function (promptText, opts = {}) {
     const parts = [{ text: String(promptText || '') }];
     if (opts.images && opts.images.length) {
       for (const img of opts.images) {
-        const b64 = await blobToBase64(img);
-        parts.push({ inlineData: { mimeType: img.type || 'image/jpeg', data: b64 } });
+        parts.push({ inlineData: { mimeType: img.type || 'image/jpeg', data: await blobToBase64(img) } });
       }
     }
     const raw = await callGemini([{ role: 'user', parts }], opts, true);
     const cleaned = raw.replace(/^```json\s*/i, '').replace(/```\s*$/, '').trim();
-    try {
-      return JSON.parse(cleaned);
-    } catch (e) {
-      throw { code: 'invalid_json' };
-    }
+    try { return JSON.parse(cleaned); } catch (e) { throw { code: 'invalid_json' }; }
   };
 
   sample.limits = async () => ({ images: { maxCount: 4 } });
