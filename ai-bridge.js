@@ -1,8 +1,9 @@
-// ai-bridge.js — Cầu nối chạy Institute độc lập với Gemini API (BYOK)
+// ai-bridge.js — Tự động dò model Gemini mạnh nhất khả dụng cho API key của bạn
 (function () {
   if (window.claude && window.claude.use) return;
 
   const KEY_STORAGE = 'gbcfa:gemini_key';
+  let CACHED_MODELS = null;
 
   function getApiKey() {
     let key = localStorage.getItem(KEY_STORAGE);
@@ -18,6 +19,45 @@
     return key;
   }
 
+  async function pickModel(key, tier) {
+    if (!CACHED_MODELS) {
+      const r = await fetch('https://generativelanguage.googleapis.com/v1beta/models', {
+        headers: { 'x-goog-api-key': key }
+      });
+      if (!r.ok) {
+        const t = await r.text().catch(() => '');
+        alert(`Không lấy được danh sách model (${r.status}):\n${t}`);
+        if (r.status === 400 || r.status === 401 || r.status === 403) localStorage.removeItem(KEY_STORAGE);
+        throw new Error('ListModels failed');
+      }
+      const data = await r.json();
+      CACHED_MODELS = (data.models || [])
+        .filter(m => (m.supportedGenerationMethods || []).includes('generateContent'))
+        .map(m => m.name.replace(/^models\//, ''))
+        .filter(n => !/embedding|tts|image|audio|robotics|computer-use|aqa/i.test(n));
+    }
+
+    // Ưu tiên chọn bản mới & mạnh nhất có sẵn trong tài khoản của bạn
+    const rank = (name) => {
+      let s = 0;
+      const v = name.match(/gemini-(\d+(?:\.\d+)?)/i);
+      if (v) s += parseFloat(v[1]) * 100;
+      if (tier === 'complex') {
+        if (/pro/i.test(name)) s += 50;
+        else if (/flash/i.test(name) && !/lite/i.test(name)) s += 30;
+      } else {
+        if (/flash/i.test(name) && !/lite/i.test(name)) s += 50;
+        else if (/pro/i.test(name)) s += 40;
+      }
+      if (/lite/i.test(name)) s -= 15;
+      if (/exp|preview/i.test(name)) s -= 5;
+      return s;
+    };
+
+    const sorted = [...CACHED_MODELS].sort((a, b) => rank(b) - rank(a));
+    return sorted[0] || 'gemini-3.5-flash-lite';
+  }
+
   async function blobToBase64(blob) {
     return new Promise((res, rej) => {
       const r = new FileReader();
@@ -29,37 +69,23 @@
 
   async function callGemini(contents, opts = {}, isJson = false) {
     const key = getApiKey();
-    const model = 'gemini-3.5-pro'; 
+    const model = await pickModel(key, opts.modelTier);
     const url = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`;
 
     const body = { contents };
-    if (isJson) {
-      body.generationConfig = { responseMimeType: 'application/json' };
-    }
+    if (isJson) body.generationConfig = { responseMimeType: 'application/json' };
 
-    let resp;
-    try {
-      resp = await fetch(url, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'x-goog-api-key': key
-        },
-        body: JSON.stringify(body),
-        signal: opts.signal
-      });
-    } catch (netErr) {
-      if (netErr && netErr.name === 'AbortError') throw { code: 'cancelled' };
-      alert('Lỗi kết nối mạng / CORS:\n' + (netErr?.message || netErr));
-      throw netErr;
-    }
+    const resp = await fetch(url, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'x-goog-api-key': key },
+      body: JSON.stringify(body),
+      signal: opts.signal
+    });
 
     if (!resp.ok) {
       const errTxt = await resp.text().catch(() => '');
-      alert(`Lỗi từ Google (${resp.status}):\n${errTxt}`);
-      if (resp.status === 400 || resp.status === 401 || resp.status === 403) {
-        localStorage.removeItem(KEY_STORAGE);
-      }
+      alert(`Lỗi từ Google khi gọi ${model} (${resp.status}):\n${errTxt}`);
+      if (resp.status === 400 || resp.status === 401 || resp.status === 403) localStorage.removeItem(KEY_STORAGE);
       if (resp.status === 429) throw { code: 'rate_limited' };
       throw new Error(`Gemini API lỗi ${resp.status}`);
     }
@@ -75,25 +101,19 @@
       role: m.role === 'assistant' ? 'model' : 'user',
       parts: [{ text: String(m.content || '') }]
     }));
-    const text = await callGemini(contents, opts, false);
-    return { text };
+    return { text: await callGemini(contents, opts, false) };
   };
 
   sample.json = async function (promptText, opts = {}) {
     const parts = [{ text: String(promptText || '') }];
     if (opts.images && opts.images.length) {
       for (const img of opts.images) {
-        const b64 = await blobToBase64(img);
-        parts.push({ inlineData: { mimeType: img.type || 'image/jpeg', data: b64 } });
+        parts.push({ inlineData: { mimeType: img.type || 'image/jpeg', data: await blobToBase64(img) } });
       }
     }
     const raw = await callGemini([{ role: 'user', parts }], opts, true);
     const cleaned = raw.replace(/^```json\s*/i, '').replace(/```\s*$/, '').trim();
-    try {
-      return JSON.parse(cleaned);
-    } catch (e) {
-      throw { code: 'invalid_json' };
-    }
+    try { return JSON.parse(cleaned); } catch (e) { throw { code: 'invalid_json' }; }
   };
 
   sample.limits = async () => ({ images: { maxCount: 4 } });
