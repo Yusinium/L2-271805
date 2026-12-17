@@ -45,13 +45,14 @@
     });
 
     if (!resp.ok) {
-      if (resp.status === 400 || resp.status === 403) {
-        localStorage.removeItem(KEY_STORAGE); // Xóa key sai để lần sau hỏi lại
-      }
-      if (resp.status === 429) throw { code: 'rate_limited' };
-      throw new Error(`Gemini API lỗi ${resp.status}`);
-    }
-
+  const errTxt = await resp.text().catch(() => '');
+  alert(`Lỗi từ Google (${resp.status}):\n${errTxt}`);
+  if (resp.status === 400 || resp.status === 403) {
+    localStorage.removeItem(KEY_STORAGE);
+  }
+  if (resp.status === 429) throw { code: 'rate_limited' };
+  throw new Error(`Gemini API lỗi ${resp.status}`);
+}
     const data = await resp.json();
     const text = data?.candidates?.[0]?.content?.parts?.map(p => p.text || '').join('') || '';
     if (opts.onText) opts.onText({ text });
