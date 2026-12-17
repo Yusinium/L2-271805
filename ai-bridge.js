@@ -1,4 +1,4 @@
-// ai-bridge.js — Tự động dò model Gemini mạnh nhất khả dụng cho API key của bạn
+// ai-bridge.js — Cầu nối chạy Institute độc lập với Gemini API (tự động chọn model & dự phòng)
 (function () {
   if (window.claude && window.claude.use) return;
 
@@ -19,7 +19,7 @@
     return key;
   }
 
-  async function pickModel(key, tier) {
+  async function pickModels(key, tier) {
     if (!CACHED_MODELS) {
       const r = await fetch('https://generativelanguage.googleapis.com/v1beta/models', {
         headers: { 'x-goog-api-key': key }
@@ -27,7 +27,9 @@
       if (!r.ok) {
         const t = await r.text().catch(() => '');
         alert(`Không lấy được danh sách model (${r.status}):\n${t}`);
-        if (r.status === 400 || r.status === 401 || r.status === 403) localStorage.removeItem(KEY_STORAGE);
+        if (r.status === 400 || r.status === 401 || r.status === 403) {
+          localStorage.removeItem(KEY_STORAGE);
+        }
         throw new Error('ListModels failed');
       }
       const data = await r.json();
@@ -37,7 +39,6 @@
         .filter(n => !/embedding|tts|image|audio|robotics|computer-use|aqa/i.test(n));
     }
 
-    // Ưu tiên chọn bản mới & mạnh nhất có sẵn trong tài khoản của bạn
     const rank = (name) => {
       let s = 0;
       const v = name.match(/gemini-(\d+(?:\.\d+)?)/i);
@@ -55,7 +56,7 @@
     };
 
     const sorted = [...CACHED_MODELS].sort((a, b) => rank(b) - rank(a));
-    return sorted[0] || 'gemini-3.5-flash-lite';
+    return sorted.length ? sorted.slice(0, 4) : ['gemini-3.5-flash-lite'];
   }
 
   async function blobToBase64(blob) {
@@ -69,31 +70,57 @@
 
   async function callGemini(contents, opts = {}, isJson = false) {
     const key = getApiKey();
-    const model = await pickModel(key, opts.modelTier);
-    const url = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`;
-
+    const models = await pickModels(key, opts.modelTier);
     const body = { contents };
-    if (isJson) body.generationConfig = { responseMimeType: 'application/json' };
+    if (isJson) {
+      body.generationConfig = { responseMimeType: 'application/json' };
+    }
 
-    const resp = await fetch(url, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', 'x-goog-api-key': key },
-      body: JSON.stringify(body),
-      signal: opts.signal
-    });
+    let lastErr = null;
+    for (const model of models) {
+      const url = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`;
+      let resp;
+      try {
+        resp = await fetch(url, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'x-goog-api-key': key
+          },
+          body: JSON.stringify(body),
+          signal: opts.signal
+        });
+      } catch (netErr) {
+        if (netErr && netErr.name === 'AbortError') throw { code: 'cancelled' };
+        alert('Lỗi kết nối mạng:\n' + (netErr?.message || netErr));
+        throw netErr;
+      }
 
-    if (!resp.ok) {
+      if (resp.ok) {
+        const data = await resp.json();
+        const text = data?.candidates?.[0]?.content?.parts?.map(p => p.text || '').join('') || '';
+        if (opts.onText) opts.onText({ text });
+        return text;
+      }
+
       const errTxt = await resp.text().catch(() => '');
+      lastErr = { status: resp.status, model, errTxt };
+
+      if (resp.status === 400 || resp.status === 401 || resp.status === 403) {
+        localStorage.removeItem(KEY_STORAGE);
+        alert(`Lỗi xác thực API Key (${resp.status}):\n${errTxt}`);
+        throw new Error(`Gemini API lỗi ${resp.status}`);
+      }
+      if (resp.status === 503 || resp.status === 429) {
+        continue; // Quá tải hoặc giới hạn tạm thời -> tự động chuyển sang model kế tiếp
+      }
+
       alert(`Lỗi từ Google khi gọi ${model} (${resp.status}):\n${errTxt}`);
-      if (resp.status === 400 || resp.status === 401 || resp.status === 403) localStorage.removeItem(KEY_STORAGE);
-      if (resp.status === 429) throw { code: 'rate_limited' };
       throw new Error(`Gemini API lỗi ${resp.status}`);
     }
 
-    const data = await resp.json();
-    const text = data?.candidates?.[0]?.content?.parts?.map(p => p.text || '').join('') || '';
-    if (opts.onText) opts.onText({ text });
-    return text;
+    alert(`Tất cả model đều đang quá tải (${lastErr?.status || 'lỗi mạng'}). Bạn thử lại sau 1 phút nhé.`);
+    throw { code: 'rate_limited' };
   }
 
   const sample = async function (messages, opts = {}) {
@@ -101,19 +128,25 @@
       role: m.role === 'assistant' ? 'model' : 'user',
       parts: [{ text: String(m.content || '') }]
     }));
-    return { text: await callGemini(contents, opts, false) };
+    const text = await callGemini(contents, opts, false);
+    return { text };
   };
 
   sample.json = async function (promptText, opts = {}) {
     const parts = [{ text: String(promptText || '') }];
     if (opts.images && opts.images.length) {
       for (const img of opts.images) {
-        parts.push({ inlineData: { mimeType: img.type || 'image/jpeg', data: await blobToBase64(img) } });
+        const b64 = await blobToBase64(img);
+        parts.push({ inlineData: { mimeType: img.type || 'image/jpeg', data: b64 } });
       }
     }
     const raw = await callGemini([{ role: 'user', parts }], opts, true);
     const cleaned = raw.replace(/^```json\s*/i, '').replace(/```\s*$/, '').trim();
-    try { return JSON.parse(cleaned); } catch (e) { throw { code: 'invalid_json' }; }
+    try {
+      return JSON.parse(cleaned);
+    } catch (e) {
+      throw { code: 'invalid_json' };
+    }
   };
 
   sample.limits = async () => ({ images: { maxCount: 4 } });
