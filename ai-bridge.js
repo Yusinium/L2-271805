@@ -1,13 +1,13 @@
 // ai-bridge.js — Cầu nối chạy Institute độc lập với Gemini API (BYOK)
 (function () {
-  if (window.claude && window.claude.use) return; // Đang mở trên claude.ai thì giữ nguyên
+  if (window.claude && window.claude.use) return;
 
   const KEY_STORAGE = 'gbcfa:gemini_key';
 
   function getApiKey() {
     let key = localStorage.getItem(KEY_STORAGE);
     if (!key) {
-      key = prompt('Nhập Gemini API Key của bạn (lấy miễn phí tại aistudio.google.com).\nKey chỉ lưu trên trình duyệt này:');
+      key = prompt('Nhập Gemini API Key của bạn (lấy tại aistudio.google.com).\nKey chỉ lưu trên trình duyệt này:');
       if (key && key.trim()) {
         key = key.trim();
         localStorage.setItem(KEY_STORAGE, key);
@@ -30,29 +30,40 @@
   async function callGemini(contents, opts = {}, isJson = false) {
     const key = getApiKey();
     const model = opts.modelTier === 'complex' ? 'gemini-2.5-pro' : 'gemini-2.5-flash';
-    const url = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${encodeURIComponent(key)}`;
+    const url = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`;
 
     const body = { contents };
     if (isJson) {
       body.generationConfig = { responseMimeType: 'application/json' };
     }
 
-    const resp = await fetch(url, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(body),
-      signal: opts.signal
-    });
+    let resp;
+    try {
+      resp = await fetch(url, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'x-goog-api-key': key
+        },
+        body: JSON.stringify(body),
+        signal: opts.signal
+      });
+    } catch (netErr) {
+      if (netErr && netErr.name === 'AbortError') throw { code: 'cancelled' };
+      alert('Lỗi kết nối mạng / CORS:\n' + (netErr?.message || netErr));
+      throw netErr;
+    }
 
     if (!resp.ok) {
-  const errTxt = await resp.text().catch(() => '');
-  alert(`Lỗi từ Google (${resp.status}):\n${errTxt}`);
-  if (resp.status === 400 || resp.status === 403) {
-    localStorage.removeItem(KEY_STORAGE);
-  }
-  if (resp.status === 429) throw { code: 'rate_limited' };
-  throw new Error(`Gemini API lỗi ${resp.status}`);
-}
+      const errTxt = await resp.text().catch(() => '');
+      alert(`Lỗi từ Google (${resp.status}):\n${errTxt}`);
+      if (resp.status === 400 || resp.status === 401 || resp.status === 403) {
+        localStorage.removeItem(KEY_STORAGE);
+      }
+      if (resp.status === 429) throw { code: 'rate_limited' };
+      throw new Error(`Gemini API lỗi ${resp.status}`);
+    }
+
     const data = await resp.json();
     const text = data?.candidates?.[0]?.content?.parts?.map(p => p.text || '').join('') || '';
     if (opts.onText) opts.onText({ text });
@@ -102,7 +113,7 @@
     use: async (cap) => {
       if (cap === 'sample') return sample;
       if (cap === 'downloads') return downloads;
-      return null; // 'db' trả về null để app tự dùng localDB (localStorage)
+      return null;
     }
   };
 })();
